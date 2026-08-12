@@ -199,6 +199,7 @@ namespace AdminMonitoring.API.GraphQL
                 // WEEKLY PRINT ACTIVITY
                 // =========================
 
+
                 WeeklyPrintActivity = new List<WeeklyActivityDto>
                 {
                     new WeeklyActivityDto
