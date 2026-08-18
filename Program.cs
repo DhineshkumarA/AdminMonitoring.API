@@ -1,8 +1,13 @@
 using Microsoft.EntityFrameworkCore;
 using AdminMonitoring.API.Data;
 using AdminMonitoring.API.GraphQL;
+using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
+
+
+
+
 
 builder.Services.AddControllers();
 
@@ -31,6 +36,38 @@ builder.Services.AddOpenApi();
 
 
 var app = builder.Build();
+
+
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<LabelDbContext>();
+
+    try
+    {
+        var connected = db.Database.CanConnect();
+
+        Console.WriteLine(
+            connected
+                ? "================================="
+                : "================================="
+        );
+
+        Console.WriteLine(
+            connected
+                ? "POSTGRESQL CONNECTION SUCCESS"
+                : "POSTGRESQL CONNECTION FAILED"
+        );
+
+        Console.WriteLine("=================================");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine("=================================");
+        Console.WriteLine("POSTGRESQL CONNECTION ERROR");
+        Console.WriteLine(ex.Message);
+        Console.WriteLine("=================================");
+    }
+}
 
 if (app.Environment.IsDevelopment())
 {

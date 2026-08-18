@@ -6,20 +6,29 @@
         public int TotalUsers { get; set; }
         public int TotalTemplates { get; set; }
         public int PrintJobs { get; set; }
-        public int DataImports { get; set; }
-        public int FailedImports { get; set; }
+        public int TotalCategories { get; set; }
+        public int TotalCompanies { get; set; }
 
         // Charts
         public List<UserActivityDto> UserActivity { get; set; } = new();
+        public List<CompanyActivityDto> CompanyActivity { get; set; } = new();
         public List<CategoryActivityDto> TemplatesByCategory { get; set; } = new();
         public List<WeeklyActivityDto> WeeklyPrintActivity { get; set; } = new();
+    }
+
+    public class CompanyActivityDto
+    {
+        public string CompanyId { get; set; } = "";
+        public string CompanyName { get; set; } = "";
+        public int UserCount { get; set; }
+        public int PrintJobs { get; set; }
     }
 
     
 
     public class UserActivityDto
     {
-        public int Id { get; set; }
+        public long Id { get; set; }
         public string Name { get; set; } = "";
         public int Percentage { get; set; }
         public int Templates { get; set; }
