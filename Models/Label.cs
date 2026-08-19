@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations.Schema;
+using System.ComponentModel.DataAnnotations.Schema;
 
 namespace AdminMonitoring.API.Models;
 
@@ -43,4 +43,7 @@ public class Label
 
     [Column("USER_INSERTED")]
     public string? UserInserted { get; set; }
+
+    [Column("FIELDS", TypeName = "jsonb")]
+    public string? Fields { get; set; }
 }

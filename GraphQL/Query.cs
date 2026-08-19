@@ -1,5 +1,6 @@
-﻿using AdminMonitoring.API.Data;
+using AdminMonitoring.API.Data;
 using AdminMonitoring.API.DTOs;
+using AdminMonitoring.API.Models;
 using Microsoft.EntityFrameworkCore;
 
 namespace AdminMonitoring.API.GraphQL
@@ -191,7 +192,7 @@ namespace AdminMonitoring.API.GraphQL
                     template,
                     category = categories.FirstOrDefault()
                 })
-            .GroupBy(x => x.category != null
+            .GroupBy(x => x.category != null && x.category.Name != null
                 ? x.category.Name
                 : "Uncategorized")
             .Select(g => new CategoryActivityDto
@@ -202,44 +203,87 @@ namespace AdminMonitoring.API.GraphQL
             .OrderByDescending(x => x.Count)
             .ToListAsync();
 
-        var weeklyPrintActivity = await db.Labels
+        var weeklyPrintActivityRaw = await db.Labels
             .Where(l => l.DateStamp.HasValue)
             .GroupBy(l => l.DateStamp!.Value.DayOfWeek)
-            .Select(g => new WeeklyActivityDto
+            .Select(g => new
             {
-                Day = g.Key.ToString(),
+                DayOfWeek = g.Key,
                 PrintJobs = g.Count()
             })
             .ToListAsync();
 
+        var daysOfWeekOrder = new[]
+        {
+            DayOfWeek.Monday,
+            DayOfWeek.Tuesday,
+            DayOfWeek.Wednesday,
+            DayOfWeek.Thursday,
+            DayOfWeek.Friday,
+            DayOfWeek.Saturday,
+            DayOfWeek.Sunday
+        };
+
+        var weeklyPrintActivity = daysOfWeekOrder
+            .Select(day => new WeeklyActivityDto
+            {
+                Day = day.ToString(),
+                PrintJobs = weeklyPrintActivityRaw.FirstOrDefault(x => x.DayOfWeek == day)?.PrintJobs ?? 0
+            })
+            .ToList();
+
+        var activeThreshold = DateTime.UtcNow.AddMinutes(-15);
+        var designersOnline = await db.Users
+            .CountAsync(u => u.LastLogon.HasValue && u.LastLogon.Value >= activeThreshold);
+
+        if (designersOnline == 0)
+        {
+            var todayUtc = DateTime.UtcNow.Date;
+            designersOnline = await db.Users
+                .CountAsync(u => u.LastLogon.HasValue && u.LastLogon.Value.Date == todayUtc);
+        }
+
+        var recentLabels = await db.Labels
+            .OrderByDescending(l => l.DateStamp ?? l.DateStampInserted)
+            .Take(100)
+            .ToListAsync();
+
+        string spoolQueueStatus = "HEALTHY";
+        if (recentLabels.Any())
+        {
+            var failedCount = recentLabels.Count(l => l.Status == 2);
+            var queuedCount = recentLabels.Count(l => l.Status == 0);
+            var failRate = (double)failedCount / recentLabels.Count * 100;
+
+            if (failRate > 15 || failedCount >= 10)
+            {
+                spoolQueueStatus = "CRITICAL";
+            }
+            else if (failRate > 5 || queuedCount > 15)
+            {
+                spoolQueueStatus = "WARNING";
+            }
+            else
+            {
+                spoolQueueStatus = "HEALTHY";
+            }
+        }
+
         return new DashboardDto
         {
-                TotalUsers = totalUsers,
-                TotalTemplates = totalTemplates,
-                PrintJobs = printJobs,
-                TotalCategories = totalCategories,
-                TotalCompanies = totalCompanies,
-
-                // =========================
-                // USER ACTIVITY
-                // =========================
-
-                UserActivity = userActivity,
-
-                CompanyActivity = companyActivity,
-
-                // We will replace these with DB data next
-                TemplatesByCategory = templatesByCategory,
-
-                WeeklyPrintActivity = weeklyPrintActivity,
-
-                // =========================
-                // TEMPLATES BY CATEGORY
-                // =========================
-
-                
-            };
-        }
+            TotalUsers = totalUsers,
+            TotalTemplates = totalTemplates,
+            PrintJobs = printJobs,
+            TotalCategories = totalCategories,
+            TotalCompanies = totalCompanies,
+            DesignersOnline = designersOnline,
+            SpoolQueueStatus = spoolQueueStatus,
+            UserActivity = userActivity,
+            CompanyActivity = companyActivity,
+            TemplatesByCategory = templatesByCategory,
+            WeeklyPrintActivity = weeklyPrintActivity
+        };
+    }
 
         public async Task<List<UserActivityDto>> GetCompanyUsers(
             string companyId,
@@ -346,6 +390,202 @@ namespace AdminMonitoring.API.GraphQL
                     })
                     .ToList()
             };
+        }
+
+        private static string? ExtractJsonField(string? jsonString, string propertyName)
+        {
+            if (string.IsNullOrWhiteSpace(jsonString)) return null;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(jsonString);
+                if (doc.RootElement.TryGetProperty(propertyName, out var prop))
+                {
+                    return prop.GetString();
+                }
+            }
+            catch
+            {
+                // ignore malformed json
+            }
+            return null;
+        }
+
+        public async Task<List<CategoryTemplateDto>> GetCategoryTemplates(
+            string categoryName,
+            [Service] LabelDbContext db)
+        {
+            var category = await db.Categories
+                .FirstOrDefaultAsync(c => c.Name == categoryName);
+
+            IQueryable<Template> templatesQuery;
+
+            if (category != null)
+            {
+                templatesQuery = db.Templates.Where(t => t.CategoryId == category.Id);
+            }
+            else if (string.Equals(categoryName, "Uncategorized", StringComparison.OrdinalIgnoreCase))
+            {
+                var validCategoryIds = await db.Categories.Select(c => c.Id).ToListAsync();
+                templatesQuery = db.Templates.Where(t => !validCategoryIds.Contains(t.CategoryId));
+            }
+            else
+            {
+                templatesQuery = db.Templates.Where(t => t.Name != null && t.Name.Contains(categoryName));
+            }
+
+            var templates = await templatesQuery.ToListAsync();
+
+            var users = await db.Users.ToListAsync();
+            var userMap = users.ToDictionary(u => u.Id.ToString(), u => $"{u.FirstName ?? ""} {u.LastName ?? ""}".Trim());
+
+            var allLabels = await db.Labels
+                .Select(l => new { l.Id, l.TemplateId, l.Fields })
+                .ToListAsync();
+
+            var templatePrintCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var lbl in allLabels)
+            {
+                var templateKey = lbl.TemplateId;
+                if (string.IsNullOrWhiteSpace(templateKey) && !string.IsNullOrWhiteSpace(lbl.Fields))
+                {
+                    templateKey = ExtractJsonField(lbl.Fields, "template");
+                }
+
+                if (!string.IsNullOrWhiteSpace(templateKey))
+                {
+                    templatePrintCounts[templateKey] = templatePrintCounts.TryGetValue(templateKey, out var c) ? c + 1 : 1;
+                }
+            }
+
+            var result = templates.Select(t =>
+            {
+                int printJobs = 0;
+                if (templatePrintCounts.TryGetValue(t.Id.ToString(), out var countById))
+                {
+                    printJobs += countById;
+                }
+                else if (templatePrintCounts.TryGetValue(t.Id.ToString("N"), out var countByN))
+                {
+                    printJobs += countByN;
+                }
+
+                if (t.Name != null && templatePrintCounts.TryGetValue(t.Name, out var countByName))
+                {
+                    printJobs += countByName;
+                }
+
+                return new CategoryTemplateDto
+                {
+                    Id = t.Id.ToString(),
+                    Name = t.Name ?? "Untitled Template",
+                    PaperSize = t.PaperSize ?? "Standard",
+                    Orientation = t.Orientation ?? "Portrait",
+                    Version = t.Version,
+                    Width = t.Width,
+                    Height = t.Height,
+                    Stable = t.Stable,
+                    LockTemplate = t.LockTemplate,
+                    DateStamp = t.DateStamp ?? t.DateStampInserted,
+                    PrintJobs = printJobs,
+                    Author = (t.UserUpdated != null && userMap.TryGetValue(t.UserUpdated, out var author)) ? author : (t.UserInserted != null && userMap.TryGetValue(t.UserInserted, out var insAuthor)) ? insAuthor : "Admin"
+                };
+            })
+            .OrderByDescending(x => x.PrintJobs)
+            .ThenByDescending(x => x.DateStamp)
+            .ToList();
+
+            return result;
+        }
+
+        public async Task<List<TemplateLabelDto>> GetTemplateLabels(
+            string templateId,
+            [Service] LabelDbContext db)
+        {
+            var targetTemplate = await db.Templates
+                .FirstOrDefaultAsync(t => t.Id.ToString() == templateId || (t.Name != null && t.Name == templateId));
+
+            var targetName = targetTemplate?.Name;
+            var targetGuidStr = targetTemplate?.Id.ToString() ?? templateId;
+
+            var allLabels = await db.Labels
+                .OrderByDescending(l => l.DateStamp ?? l.DateStampInserted)
+                .Take(250)
+                .ToListAsync();
+
+            var matchingLabels = allLabels.Where(l =>
+            {
+                var lblTemplate = l.TemplateId;
+                if (string.IsNullOrWhiteSpace(lblTemplate) && !string.IsNullOrWhiteSpace(l.Fields))
+                {
+                    lblTemplate = ExtractJsonField(l.Fields, "template");
+                }
+
+                if (string.IsNullOrWhiteSpace(lblTemplate)) return false;
+
+                return string.Equals(lblTemplate, targetGuidStr, StringComparison.OrdinalIgnoreCase) ||
+                       (targetName != null && string.Equals(lblTemplate, targetName, StringComparison.OrdinalIgnoreCase)) ||
+                       string.Equals(lblTemplate, templateId, StringComparison.OrdinalIgnoreCase);
+            }).ToList();
+
+            var userIds = matchingLabels
+                .Select(l => l.UserUpdated ?? l.UserInserted)
+                .Where(id => !string.IsNullOrEmpty(id))
+                .Distinct()
+                .ToList();
+
+            var users = await db.Users
+                .Where(u => userIds.Contains(u.Id.ToString()))
+                .ToListAsync();
+
+            var companyIds = users
+                .Select(u => u.CompanyId)
+                .Where(cid => !string.IsNullOrEmpty(cid))
+                .Distinct()
+                .ToList();
+
+            var companies = await db.Companies
+                .Where(c => companyIds.Contains(c.Id))
+                .ToListAsync();
+
+            var userDict = users.ToDictionary(u => u.Id.ToString(), u => u);
+            var compDict = companies.ToDictionary(c => c.Id, c => c);
+
+            var result = matchingLabels.Select(l =>
+            {
+                var userId = l.UserUpdated ?? l.UserInserted ?? "";
+                userDict.TryGetValue(userId, out var user);
+                Company? company = null;
+                if (user?.CompanyId != null)
+                {
+                    compDict.TryGetValue(user.CompanyId, out company);
+                }
+
+                var product = l.Product;
+                if (string.IsNullOrWhiteSpace(product) && !string.IsNullOrWhiteSpace(l.Fields))
+                {
+                    product = ExtractJsonField(l.Fields, "product");
+                }
+
+                return new TemplateLabelDto
+                {
+                    Id = l.Id,
+                    LabelId = l.LabelId ?? $"LBL-{l.Id}",
+                    Product = product ?? "Standard Label",
+                    HostName = l.HostName ?? "Workstation",
+                    Status = l.Status ?? 1,
+                    Remarks = l.Remarks ?? "",
+                    Priority = l.Priority ?? 1,
+                    DateStamp = l.DateStamp ?? l.DateStampInserted,
+                    UserId = userId,
+                    UserName = user != null ? $"{user.FirstName ?? ""} {user.LastName ?? ""}".Trim() : "System",
+                    UserEmail = user?.Email ?? "",
+                    CompanyName = company?.Name ?? "General",
+                    CompanyEmail = company?.Email ?? ""
+                };
+            }).ToList();
+
+            return result;
         }
     }
 }

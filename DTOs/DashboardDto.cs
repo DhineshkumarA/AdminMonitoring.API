@@ -1,4 +1,4 @@
-﻿namespace AdminMonitoring.API.DTOs
+namespace AdminMonitoring.API.DTOs
 {
     public class DashboardDto
     {
@@ -8,6 +8,8 @@
         public int PrintJobs { get; set; }
         public int TotalCategories { get; set; }
         public int TotalCompanies { get; set; }
+        public int DesignersOnline { get; set; }
+        public string SpoolQueueStatus { get; set; } = "HEALTHY";
 
         // Charts
         public List<UserActivityDto> UserActivity { get; set; } = new();
@@ -63,5 +65,38 @@
     {
         public string Day { get; set; } = "";
         public int PrintJobs { get; set; }
+    }
+
+    public class CategoryTemplateDto
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string PaperSize { get; set; } = "";
+        public string Orientation { get; set; } = "";
+        public decimal? Version { get; set; }
+        public int? Width { get; set; }
+        public int? Height { get; set; }
+        public int? Stable { get; set; }
+        public int? LockTemplate { get; set; }
+        public DateTime? DateStamp { get; set; }
+        public int PrintJobs { get; set; }
+        public string Author { get; set; } = "";
+    }
+
+    public class TemplateLabelDto
+    {
+        public long Id { get; set; }
+        public string LabelId { get; set; } = "";
+        public string Product { get; set; } = "";
+        public string HostName { get; set; } = "";
+        public int? Status { get; set; }
+        public string Remarks { get; set; } = "";
+        public int? Priority { get; set; }
+        public DateTime? DateStamp { get; set; }
+        public string UserId { get; set; } = "";
+        public string UserName { get; set; } = "";
+        public string UserEmail { get; set; } = "";
+        public string CompanyName { get; set; } = "";
+        public string CompanyEmail { get; set; } = "";
     }
 }
