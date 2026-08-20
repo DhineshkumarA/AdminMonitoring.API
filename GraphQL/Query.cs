@@ -587,5 +587,238 @@ namespace AdminMonitoring.API.GraphQL
 
             return result;
         }
+
+        public async Task<MigrationDashboardDto> GetMigrationDashboard(
+            [Service] MigrationDbContext migrationDb)
+        {
+            var migrations = await migrationDb.Migrations.ToListAsync();
+            var histories = await migrationDb.MigrationHistories.ToListAsync();
+            var schedules = await migrationDb.Schedules.ToListAsync();
+
+            var totalMigrations = migrations.Count;
+            var activePipelines = migrations.Count(m =>
+                string.Equals(m.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.Status, "IN PROGRESS", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.Status, "PROCESSING", StringComparison.OrdinalIgnoreCase));
+
+            var totalSchedules = schedules.Count;
+
+            long totalRecords = histories.Sum(h => (long)(h.TotalRecords ?? 0));
+            long totalSuccess = histories.Sum(h => (long)(h.SuccessCount ?? 0));
+            long totalError = histories.Sum(h => (long)(h.ErrorCount ?? 0));
+            long totalWarning = histories.Sum(h => (long)(h.WarningCount ?? 0));
+
+            int successRate = 100;
+            if (totalRecords > 0)
+            {
+                successRate = (int)Math.Round((double)totalSuccess / totalRecords * 100);
+            }
+            else if (histories.Count > 0)
+            {
+                var completedRuns = histories.Count(h =>
+                    string.Equals(h.Status, "SUCCESS", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(h.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase));
+                successRate = (int)Math.Round((double)completedRuns / histories.Count * 100);
+            }
+
+            var failedMigrations = migrations.Count(m =>
+                string.Equals(m.Status, "FAILED", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.Status, "ERROR", StringComparison.OrdinalIgnoreCase));
+
+            string queueStatus = "HEALTHY";
+            var recentFailures = histories.Count(h => string.Equals(h.Status, "FAILED", StringComparison.OrdinalIgnoreCase));
+            var highRetries = migrations.Count(m => (m.RetryCount ?? 0) >= 3);
+            if (failedMigrations > 2 || recentFailures > 5 || highRetries > 0)
+            {
+                queueStatus = "CRITICAL";
+            }
+            else if (failedMigrations > 0 || recentFailures > 0 || (histories.Any() && totalError > 0))
+            {
+                queueStatus = "WARNING";
+            }
+
+            var statusGroups = migrations
+                .GroupBy(m => string.IsNullOrWhiteSpace(m.Status) ? "UNKNOWN" : m.Status.ToUpper())
+                .Select(g => new MigrationStatusDistributionDto
+                {
+                    Status = g.Key,
+                    Count = g.Count(),
+                    Percentage = totalMigrations > 0 ? (int)Math.Round((double)g.Count() / totalMigrations * 100) : 0
+                })
+                .OrderByDescending(x => x.Count)
+                .ToList();
+
+            if (!statusGroups.Any())
+            {
+                statusGroups.Add(new MigrationStatusDistributionDto { Status = "READY", Count = 0, Percentage = 0 });
+            }
+
+            var companyActivity = migrations
+                .GroupBy(m => string.IsNullOrWhiteSpace(m.CompanyId) ? "Default" : m.CompanyId)
+                .Select(g =>
+                {
+                    var compId = g.Key;
+                    var compHistories = histories.Where(h => h.CompanyId == compId || g.Any(m => m.Id == h.MigrationId)).ToList();
+                    return new MigrationCompanyActivityDto
+                    {
+                        CompanyId = compId,
+                        CompanyName = compId,
+                        MigrationCount = g.Count(),
+                        TotalRecords = compHistories.Sum(h => (long)(h.TotalRecords ?? 0)),
+                        SuccessCount = compHistories.Sum(h => (long)(h.SuccessCount ?? 0)),
+                        ErrorCount = compHistories.Sum(h => (long)(h.ErrorCount ?? 0))
+                    };
+                })
+                .OrderByDescending(c => c.TotalRecords)
+                .ThenByDescending(c => c.MigrationCount)
+                .ToList();
+
+            var daysOfWeekOrder = new[]
+            {
+                DayOfWeek.Monday,
+                DayOfWeek.Tuesday,
+                DayOfWeek.Wednesday,
+                DayOfWeek.Thursday,
+                DayOfWeek.Friday,
+                DayOfWeek.Saturday,
+                DayOfWeek.Sunday
+            };
+
+            var weeklyThroughput = daysOfWeekOrder.Select(day =>
+            {
+                var dayHistories = histories.Where(h => h.StartTime.HasValue && h.StartTime.Value.DayOfWeek == day).ToList();
+                return new MigrationWeeklyThroughputDto
+                {
+                    Day = day.ToString(),
+                    TotalRecords = dayHistories.Sum(h => (long)(h.TotalRecords ?? 0)),
+                    SuccessRecords = dayHistories.Sum(h => (long)(h.SuccessCount ?? 0)),
+                    ErrorRecords = dayHistories.Sum(h => (long)(h.ErrorCount ?? 0))
+                };
+            }).ToList();
+
+            var migrationDict = migrations.ToDictionary(m => m.Id, m => m.Name ?? "Untitled Migration");
+
+            var migrationJobs = migrations.Select(m =>
+            {
+                var jobHistories = histories.Where(h => h.MigrationId == m.Id).OrderByDescending(h => h.StartTime ?? h.DateStamp).ToList();
+                var lastHistory = jobHistories.FirstOrDefault();
+                return new MigrationJobSummaryDto
+                {
+                    Id = m.Id.ToString(),
+                    Name = m.Name ?? "Migration Job",
+                    Status = m.Status ?? "PENDING",
+                    LastRunTime = m.LastRunTime ?? lastHistory?.StartTime,
+                    RetryCount = m.RetryCount ?? 0,
+                    LastError = m.LastError ?? "",
+                    Priority = m.Priority ?? 0,
+                    CompanyId = m.CompanyId ?? "Default",
+                    JsonConfig = m.Json ?? "",
+                    TotalRuns = jobHistories.Count,
+                    TotalRecords = jobHistories.Sum(h => (long)(h.TotalRecords ?? 0)),
+                    SuccessCount = jobHistories.Sum(h => (long)(h.SuccessCount ?? 0)),
+                    ErrorCount = jobHistories.Sum(h => (long)(h.ErrorCount ?? 0)),
+                    WarningCount = jobHistories.Sum(h => (long)(h.WarningCount ?? 0)),
+                    LastDurationSeconds = lastHistory?.DurationSeconds
+                };
+            })
+            .OrderByDescending(x => x.Priority)
+            .ThenByDescending(x => x.LastRunTime)
+            .ToList();
+
+            var recentHistories = histories
+                .OrderByDescending(h => h.StartTime ?? h.DateStamp ?? h.DateStampInserted)
+                .Take(50)
+                .Select(h => new MigrationHistoryDto
+                {
+                    Id = h.Id,
+                    MigrationId = h.MigrationId.ToString(),
+                    MigrationName = migrationDict.TryGetValue(h.MigrationId, out var name) ? name : $"Job-{h.MigrationId.ToString().Substring(0, 8)}",
+                    StartTime = h.StartTime,
+                    EndTime = h.EndTime,
+                    DurationSeconds = h.DurationSeconds,
+                    TotalRecords = h.TotalRecords ?? 0,
+                    SuccessCount = h.SuccessCount ?? 0,
+                    ErrorCount = h.ErrorCount ?? 0,
+                    WarningCount = h.WarningCount ?? 0,
+                    Status = h.Status ?? "COMPLETED",
+                    CompanyId = h.CompanyId ?? "Default",
+                    LogFileName = h.LogFileName ?? ""
+                })
+                .ToList();
+
+            return new MigrationDashboardDto
+            {
+                TotalMigrations = totalMigrations,
+                ActivePipelines = activePipelines,
+                TotalRecordsProcessed = totalRecords,
+                TotalSuccessRecords = totalSuccess,
+                TotalErrorRecords = totalError,
+                TotalWarningRecords = totalWarning,
+                SuccessRate = successRate,
+                FailedMigrations = failedMigrations,
+                TotalSchedules = totalSchedules,
+                QueueStatus = queueStatus,
+                StatusDistribution = statusGroups,
+                CompanyActivity = companyActivity,
+                WeeklyThroughput = weeklyThroughput,
+                Migrations = migrationJobs,
+                RecentHistories = recentHistories
+            };
+        }
+
+        public async Task<List<MigrationHistoryDto>> GetMigrationHistories(
+            string migrationId,
+            [Service] MigrationDbContext migrationDb)
+        {
+            if (!Guid.TryParse(migrationId, out var guid))
+            {
+                return new List<MigrationHistoryDto>();
+            }
+
+            var migration = await migrationDb.Migrations.FirstOrDefaultAsync(m => m.Id == guid);
+            var migrationName = migration?.Name ?? "Migration Job";
+
+            var histories = await migrationDb.MigrationHistories
+                .Where(h => h.MigrationId == guid)
+                .OrderByDescending(h => h.StartTime ?? h.DateStamp)
+                .Take(100)
+                .Select(h => new MigrationHistoryDto
+                {
+                    Id = h.Id,
+                    MigrationId = h.MigrationId.ToString(),
+                    MigrationName = migrationName,
+                    StartTime = h.StartTime,
+                    EndTime = h.EndTime,
+                    DurationSeconds = h.DurationSeconds,
+                    TotalRecords = h.TotalRecords ?? 0,
+                    SuccessCount = h.SuccessCount ?? 0,
+                    ErrorCount = h.ErrorCount ?? 0,
+                    WarningCount = h.WarningCount ?? 0,
+                    Status = h.Status ?? "COMPLETED",
+                    CompanyId = h.CompanyId ?? "Default",
+                    LogFileName = h.LogFileName ?? ""
+                })
+                .ToListAsync();
+
+            return histories;
+        }
+
+        public async Task<List<MigrationScheduleDto>> GetMigrationSchedules(
+            [Service] MigrationDbContext migrationDb)
+        {
+            var schedules = await migrationDb.Schedules
+                .OrderByDescending(s => s.DateStamp ?? s.DateStampInserted)
+                .Select(s => new MigrationScheduleDto
+                {
+                    Id = s.Id.ToString(),
+                    Name = s.Name ?? "Schedule",
+                    Json = s.Json ?? "",
+                    CompanyId = s.CompanyId ?? "Default",
+                    DateStamp = s.DateStamp ?? s.DateStampInserted
+                })
+                .ToListAsync();
+
+            return schedules;
+        }
     }
 }
